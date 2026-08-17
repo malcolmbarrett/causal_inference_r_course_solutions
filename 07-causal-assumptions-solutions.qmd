@@ -1,0 +1,178 @@
+---
+title: "Causal Assumptions: Solutions"
+format: html
+---
+
+This exercise is mostly a discussion, with one short check to fill in and run.
+We'll work through the causal assumptions for a question presented in *Causal Inference: What if?*: does quitting smoking make you gain weight?
+
+Causal modeling has a special place in the history of smoking research: the studies that demonstrated that smoking causes lung cancer were observational.
+Thanks to other studies, we also know that, if you're already a smoker, quitting smoking reduces your risk of lung cancer.
+However, some have observed that former smokers tend to gain weight.
+Is this the result of quitting smoking, or does something else explain this effect?
+
+The data that *Causal Inference: What if?* uses to analyze this question come from NHEFS, the National Health and Nutrition Examination Survey Epidemiologic Follow-up Study.
+NHEFS is a longitudinal, observational study.
+Participants were surveyed and examined starting in 1971 and followed up through 1982.
+Some quit smoking between the two visits and some did not, and we can compare how much weight each group gained over that period.
+
+Nothing about that comparison is causal on its own.
+The three assumptions below are what would license reading it as the effect of quitting smoking on weight gain.
+
+## Your Turn
+
+Discuss each assumption with your neighbors.
+For each one, decide how plausible it is for this question and what you would do if you thought it was violated.
+
+### Exchangeability
+
+Exchangeability requires that the two groups have the same potential outcomes on average: whether someone quit smoking is independent of the weight they would gain under either choice.
+
+- Who quits smoking, and why?
+- What would make people who quit and people who kept smoking non-exchangeable?
+- Which confounders would you need to measure to make the groups conditionally exchangeable, and which of those are hard to measure well?
+
+This DAG encodes one set of answers to those questions.
+
+```{r}
+#| label: setup
+#| include: false
+
+library(dplyr)
+library(ggplot2)
+library(ggdag)
+library(ggokabeito)
+library(causaldata)
+library(positively)
+```
+
+```{r}
+#| echo: false
+#| fig-width: 9
+
+smk_wt_dag <- dagify(
+  qsmk ~ sex +
+    race +
+    age +
+    education +
+    smokeintensity +
+    smokeyrs +
+    exercise +
+    active +
+    wt71,
+  wt82_71 ~ qsmk +
+    sex +
+    race +
+    age +
+    education +
+    smokeintensity +
+    smokeyrs +
+    exercise +
+    active +
+    wt71,
+  exposure = "qsmk",
+  outcome = "wt82_71",
+  coords = time_ordered_coords(),
+  labels = c(
+    "qsmk" = "quit\nsmoking",
+    "wt82_71" = "change in\nweight",
+    "age" = "age",
+    "sex" = "sex",
+    "race" = "race",
+    "education" = "education",
+    "wt71" = "baseline\nweight",
+    "active" = "daily\nactivity\nlevel",
+    "exercise" = "exercise",
+    "smokeintensity" = "smoking\nintensity",
+    "smokeyrs" = "yrs of\nsmoking"
+  )
+) |>
+  tidy_dagitty() |>
+  node_status()
+
+smk_wt_dag |>
+  ggplot(aes(x, y, xend = xend, yend = yend, color = status)) +
+  geom_dag_edges() +
+  geom_dag_point() +
+  geom_dag_label_repel(
+    aes(x, y, label = label),
+    # the confounders share one column, so their labels need room to the left
+    nudge_x = ifelse(smk_wt_dag$x == 1, -0.6, 0.6),
+    box.padding = 1.25,
+    inherit.aes = FALSE,
+    max.overlaps = Inf,
+    seed = 10,
+    label.size = NA,
+    label.padding = 0.1,
+    size = 14 / 3
+  ) +
+  theme_dag(base_size = 14) +
+  theme(legend.position = "none") +
+  coord_cartesian(clip = "off") +
+  scale_color_okabe_ito(na.value = "grey90") +
+  expand_plot(
+    expand_x = expansion(c(0.45, 0.2)),
+    expand_y = expansion(c(0.1, 0.1))
+  )
+```
+
+### Positivity
+
+Positivity requires that every participant has a non-zero probability of quitting and a non-zero probability of continuing.
+
+- Is there anyone in this study who could never have quit, or who was certain to quit?
+- Are there combinations of the confounders you just listed where quitting is impossible or guaranteed?
+- Would such a violation be structural or stochastic, and what would you do about each?
+
+Positivity is the one assumption here we can also look for in the data.
+`check_port()` searches the covariates for subgroups where one exposure level is rare or absent.
+
+1. Give `check_port()` the exposure, `qsmk`, and the confounders. The `confounders` vector below matches the DAG above.
+2. Keep only the subgroups the search flags: filter the tidied results to the rows where `low_support` is `TRUE`.
+
+```{r}
+nhefs <- nhefs_complete |>
+  filter(censored == 0)
+
+confounders <- c(
+  "sex",
+  "race",
+  "age",
+  "education",
+  "smokeintensity",
+  "smokeyrs",
+  "exercise",
+  "active",
+  "wt71"
+)
+
+check_port(nhefs, qsmk, all_of(confounders)) |>
+  tidy() |>
+  filter(low_support)
+```
+
+The default search reports nothing.
+`gamma` sets how many covariates may jointly define a subgroup.
+
+3. Widen the search to subgroups defined by up to three covariates.
+
+```{r}
+# the wider search grows many more trees and takes several seconds
+check_port(nhefs, qsmk, all_of(confounders), gamma = 3) |>
+  tidy() |>
+  filter(low_support) |>
+  select(description, exposure_level, n, prevalence)
+```
+
+Now discuss what you found:
+
+- Both subgroups fall under the 5% threshold. Would you call either one a violation?
+- The default search and the wider one disagree. Which would you report, and why?
+- Neither result tells you whether a violation is structural. What would?
+
+### Consistency
+
+Consistency requires that the potential outcome for quitting is the weight change we actually observe among those who quit.
+
+- What exactly does "quitting smoking" mean? Are there different ways of quitting, and do they relate to the potential outcome of weight change?
+- Could one participant quitting affect another participant's weight? Is interference plausible here?

@@ -1,0 +1,172 @@
+---
+title: "Propensity Scores: Solutions"
+format: html
+---
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(broom)
+library(touringplans)
+library(halfmoon)
+library(ggdag)
+library(ggokabeito)
+```
+
+For Your Turn, we'll be looking at an example using Walt Disney World ride data from the touringplans package.
+
+Historically, guests who stayed in a Walt Disney World resort hotel were able to access the park during "Extra Magic Hours" during which the park was closed to all other guests.
+These extra hours could be in the morning or evening.
+The Seven Dwarfs Mine Train is a ride at Walt Disney World's Magic Kingdom. Typically, each day Magic Kingdom may or may not be selected to have these "Extra Magic Hours".
+
+We are interested in examining the relationship between whether there were "Extra Magic Hours" in the morning and the average posted wait time for the Seven Dwarfs Mine Train the same day between 9 AM and 10 AM in 2018.
+
+Below is a proposed DAG for this question.
+
+*Render this document to see the DAG or refer to the slides*.
+
+```{r}
+set.seed(1234)
+
+coord_dag <- list(
+  x = c(season = 0, close = 0, weather = -1, emm = 1, wait_posted = 2),
+  y = c(season = -1, close = 1, weather = 0, emm = 0, wait_posted = 0)
+)
+
+labels <- c(
+  emm = "Extra Magic Morning",
+  wait_posted = "Average wait",
+  season = "Ticket Season",
+  weather = "Historic high temperature",
+  close = "Time park closed"
+)
+
+dagify(
+  wait_posted ~ emm + close + season + weather,
+  emm ~ weather + close + season,
+  coords = coord_dag,
+  labels = labels,
+  exposure = "emm",
+  outcome = "wait_posted"
+) |>
+  tidy_dagitty() |>
+  node_status() |>
+  ggplot(
+    aes(x, y, xend = xend, yend = yend, color = status)
+  ) +
+  geom_dag_edges_arc(curvature = c(rep(0, 6), 0.3)) +
+  geom_dag_point() +
+  geom_dag_label_repel(
+    aes(x, y, label = label),
+    box.padding = 1.25,
+    inherit.aes = FALSE,
+    max.overlaps = Inf,
+    family = "sans",
+    seed = 1630,
+    label.size = NA,
+    label.padding = 0.1,
+    size = 14 / 3
+  ) +
+  scale_color_okabe_ito(na.value = "grey90") +
+  theme_dag() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text()
+  ) +
+  coord_cartesian(clip = "off") +
+  scale_x_continuous(
+    limits = c(-1.25, 2.25),
+    breaks = c(-1, 0, 1, 2),
+    labels = c(
+      "\n(one year ago)",
+      "\n(6 months ago)",
+      "\n(3 months ago)",
+      "9am - 10am\n(Today)"
+    )
+  )
+```
+
+Here we are proposing that there are three confounders: the historic high temperature on the day, the time the park closed, and the ticket season: value, regular, or peak.
+
+We can build a propensity score model using the `seven_dwarfs_train_2018` data set from the touringplans package.
+Each row of this dataset contains information about the Seven Dwarfs Mine Train during a certain hour on a given day.
+First we need to subset the data to only include average wait times between 9 and 10 AM.
+
+```{r}
+seven_dwarfs <- seven_dwarfs_train_2018 |>
+  filter(wait_hour == 9)
+```
+
+Here's a data dictionary of the variables we need in the `seven_dwarfs` data set:
+
+  | Variable                       | Column in `seven_dwarfs`   |
+  | ------------------------------ | -------------------------- |
+  | Posted Wait Time (outcome)     | `wait_minutes_posted_avg`  |
+  | Extra Magic Morning (exposure) | `park_extra_magic_morning` |
+  | Ticket Season                  | `park_ticket_season`       |
+  | Closing Time                   | `park_close`               |
+  | Historic Temperature           | `park_temperature_high`    |
+
+## Your Turn 1
+
+Now, fit a propensity score model for `park_extra_magic_morning` using the above proposed confounders.
+
+```{r}
+propensity_model <- glm(
+  park_extra_magic_morning ~ park_ticket_season +
+    park_close +
+    park_temperature_high,
+  data = seven_dwarfs,
+  family = binomial()
+)
+```
+
+Add the propensity scores to the `seven_dwarfs` data set, call this new dataset `df`.
+
+```{r}
+df <- propensity_model |>
+  augment(type.predict = "response", data = seven_dwarfs)
+```
+
+## Your Turn 2
+
+Model statistics can't tell us how well we've adjusted for confounding, but we do have expectations about how the model behaves.
+First, check that the model is well-calibrated: among the days with a predicted probability of 0.3, about 30% should have had Extra Magic Hours in the morning.
+Expect a warning about small sample sizes in some of the windows.
+Only about 60 of these 354 days had Extra Magic Hours in the morning, so the windows at the upper end of the propensity score distribution (predicted probabilities above about 0.4) contain very few days; the warning tells you that the confidence band is imprecise there, not that you have done something wrong.
+
+```{r}
+plot_model_calibration(
+  propensity_model,
+  method = "windowed",
+  window_size = 0.15
+)
+```
+
+Next, look at how well the model discriminates between days with and without Extra Magic Hours in the morning.
+
+```{r}
+df |>
+  check_model_roc_curve(park_extra_magic_morning, .fitted) |>
+  plot_model_roc_curve()
+```
+
+Finally, calculate the area under that curve.
+Values between 0.6 and 0.8 usually mean we've picked up enough signal from the confounders to adjust for, but not so much that we have positivity problems.
+
+```{r}
+check_model_auc(df, .exposure = park_extra_magic_morning, .fitted = .fitted)
+```
+
+## Stretch goal
+
+Examine two histograms of the propensity scores, one for days with Extra Magic Morning (`park_extra_magic_morning == 1`) and one for days without it (`park_extra_magic_morning == 0`).
+How do these compare?
+
+```{r}
+df |>
+  ggplot(aes(x = .fitted)) +
+  geom_histogram(bins = 30) +
+  facet_wrap(~park_extra_magic_morning)
+```
