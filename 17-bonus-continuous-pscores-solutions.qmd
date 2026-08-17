@@ -1,0 +1,404 @@
+---
+title: "Bonus: Continuous exposures with propensity scores: Solutions"
+format: html
+---
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(broom)
+library(touringplans)
+library(propensity)
+library(halfmoon)
+library(balancing)
+library(positively)
+```
+
+For this set of exercises, we'll use propensity scores for continuous exposures.
+
+In the touringplans data set, we have information about the posted waiting times for rides. We also have a limited amount of data on the observed, actual times. The question that we will consider is this: Do posted wait times (`wait_minutes_posted_avg`) for the Seven Dwarfs Mine Train at 8 am affect actual wait times (`wait_minutes_actual_avg`) at 9 am? Here's our DAG:
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+
+library(ggdag)
+library(ggokabeito)
+
+coord_dag <- list(
+  x = c(Season = -1, close = -1, weather = -2, extra = 0, x = 1, y = 2),
+  y = c(Season = -1, close = 1, weather = 0, extra = 0, x = 0, y = 0)
+)
+
+labels <- c(
+  extra = "Extra Magic Morning",
+  x = "Average posted wait ",
+  y = "Average actual wait",
+  Season = "Ticket Season",
+  weather = "Historic high temperature",
+  close = "Time park closed"
+)
+
+dagify(
+  y ~ x + close + Season + weather + extra,
+  x ~ weather + close + Season + extra,
+  extra ~ weather + close + Season,
+  coords = coord_dag,
+  labels = labels,
+  exposure = "x",
+  outcome = "y"
+) |>
+  tidy_dagitty() |>
+  node_status() |>
+  ggplot(
+    aes(x, y, xend = xend, yend = yend, color = status)
+  ) +
+  geom_dag_edges_arc(
+    curvature = c(rep(0, 7), 0.2, 0, 0.2, 0.2, 0),
+    edge_colour = "grey70"
+  ) +
+  geom_dag_point() +
+  geom_dag_label_repel(
+    aes(x, y, label = label),
+    box.padding = 1.25,
+    inherit.aes = FALSE,
+    max.overlaps = Inf,
+    family = "sans",
+    seed = 1602,
+    label.size = NA,
+    label.padding = 0.1,
+    size = 14 / 3
+  ) +
+  scale_color_okabe_ito(na.value = "grey90") +
+  theme_dag() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text()
+  ) +
+  coord_cartesian(clip = "off") +
+  scale_x_continuous(
+    limits = c(-2.25, 2.25),
+    breaks = c(-2, -1, 0, 1, 2),
+    labels = c(
+      "\n(one year ago)",
+      "\n(6 months ago)",
+      "\n(3 months ago)",
+      "8am-9am\n(Today)",
+      "9am-10am\n(Today)"
+    )
+  )
+```
+
+First, let's wrangle our data to address our question: do posted wait times at 8 affect actual wait times at 9? We'll join the baseline data (all covariates and posted wait time at 8) with the outcome (average actual time). We also have a lot of missingness for `wait_minutes_actual_avg`, so we'll drop unobserved values for now.
+
+You don't need to update any code here, so just run this.
+
+```{r}
+eight <- seven_dwarfs_train_2018 |>
+  filter(wait_hour == 8) |>
+  select(-wait_minutes_actual_avg)
+
+nine <- seven_dwarfs_train_2018 |>
+  filter(wait_hour == 9) |>
+  select(park_date, wait_minutes_actual_avg)
+
+wait_times <- eight |>
+  left_join(nine, by = "park_date") |>
+  drop_na(wait_minutes_actual_avg)
+```
+
+## Your Turn 1
+
+First, let's calculate the propensity score model, which will be the denominator in our stabilized weights (more to come on that soon). We'll fit a model using `lm()` for `wait_minutes_posted_avg` with our covariates, then use the fitted predictions of `wait_minutes_posted_avg` (`.fitted`) to calculate the density using `dnorm()`.
+
+1. Fit a model using `lm()` with `wait_minutes_posted_avg` as the outcome and the confounders identified in the DAG.
+2. Use `augment()` to add model predictions to the data frame.
+3. In `wt_ate()`, calculate the weights using `.fitted` and `wait_minutes_posted_avg`.
+
+```{r}
+post_time_model <- lm(
+  wait_minutes_posted_avg ~
+    park_close +
+    park_extra_magic_morning +
+    park_temperature_high +
+    park_ticket_season,
+  data = wait_times
+)
+
+wait_times_wts <- post_time_model |>
+  augment(data = wait_times) |>
+  mutate(
+    wts = wt_ate(
+      .fitted,
+      wait_minutes_posted_avg,
+      exposure_type = "continuous"
+    )
+  )
+```
+
+## Your Turn 2
+
+As with the example in the slides, we have a lot of extreme values for our weights
+
+```{r}
+wait_times_wts |>
+  ggplot(aes(wts)) +
+  geom_density(col = "#E69F00", fill = "#E69F0095") +
+  scale_x_log10() +
+  theme_minimal(base_size = 20) +
+  xlab("Weights")
+```
+
+Let's now fit the marginal density to use for stabilized weights:
+
+1. Re-fit the above using stabilized weights
+
+```{r}
+wait_times_swts <- post_time_model |>
+  augment(data = wait_times) |>
+  mutate(
+    swts = wt_ate(
+      .fitted,
+      wait_minutes_posted_avg,
+      exposure_type = "continuous",
+      stabilize = TRUE
+    )
+  )
+```
+
+Take a look at the weights now that we've stabilized them:
+
+```{r}
+ggplot(wait_times_swts, aes(swts)) +
+  geom_density(col = "#E69F00", fill = "#E69F0095") +
+  scale_x_log10() +
+  theme_minimal(base_size = 20) +
+  xlab("Stabilized Weights")
+```
+
+Stabilized weights should have a mean close to 1. If the mean is far from 1, we may have issues with model misspecification or positivity violations.
+
+```{r}
+mean(wait_times_swts$swts)
+```
+
+Here, the mean is somewhat above 1. Propensity score weights for continuous exposures are sensitive to positivity violations, and a mean like this is a signal to look closer. Checking balance is another way to do that, and the bootstrap in the stretch goal is a third.
+
+## Stretch goal: Checking balance
+
+Weighting should break the association between the confounders and the exposure. For a continuous exposure, we check correlations and energy rather than standardized mean differences.
+
+1. Give `check_balance()` the weights you just created.
+2. `wait_minutes_posted_avg` is a continuous exposure, so declare the exposure type explicitly, as you did in `wt_ate()`.
+
+```{r}
+balance_metrics <- check_balance(
+  wait_times_swts,
+  .vars = c(park_temperature_high, park_extra_magic_morning),
+  .exposure = wait_minutes_posted_avg,
+  .weights = swts,
+  exposure_type = "continuous"
+)
+
+balance_metrics
+```
+
+The stabilized weights made the temperature correlation worse rather than better, and the energy distance is far larger than it was unweighted. Together with the mean above 1, that is a weight model in trouble.
+
+## Stretch goal: ETA bias
+
+The balance check said the stabilized weights are in trouble. `check_eta_bias()` measures the cost: it treats the fitted exposure and outcome models as the truth, simulates the estimator against them, and reports the bias that positivity and sparsity alone produce. Its IPW estimator weights by the same stabilized density ratio as `wt_ate()` with `stabilize = TRUE`, so this diagnoses the analysis you just ran. It cannot read `park_close` as a time, so we convert it to hours first.
+
+1. Diagnose the IPW estimator: give `check_eta_bias()` the outcome column and the estimator.
+
+```{r}
+wait_times_eta <- wait_times_swts |>
+  mutate(park_close_hours = as.numeric(park_close) / 3600)
+
+set.seed(1000)
+eta_ipw <- check_eta_bias(
+  wait_times_eta,
+  wait_minutes_posted_avg,
+  wait_minutes_actual_avg,
+  c(
+    park_close_hours,
+    park_extra_magic_morning,
+    park_temperature_high,
+    park_ticket_season
+  ),
+  estimator = "ipw",
+  exposure_type = "continuous"
+)
+
+eta_ipw
+```
+
+2. Run the same diagnostic for g-computation and compare.
+
+```{r}
+set.seed(1000)
+eta_gcomp <- check_eta_bias(
+  wait_times_eta,
+  wait_minutes_posted_avg,
+  wait_minutes_actual_avg,
+  c(
+    park_close_hours,
+    park_extra_magic_morning,
+    park_temperature_high,
+    park_ticket_season
+  ),
+  estimator = "gcomp",
+  exposure_type = "continuous"
+)
+
+eta_gcomp
+```
+
+The IPW bias is most of the size of the effect itself, while g-computation's is noise around zero. Positivity is breaking the weights here, not the outcome model, which is the same verdict the balance check gave.
+
+## Stretch goal: Balancing weights
+
+Balancing weights skip the exposure model and optimize the correlations directly.
+Two details are already handled for you: `balance()` cannot read `park_close` as a time, so we convert it to hours first, and these 85 days need a tighter convergence tolerance than the default to drive the correlations to zero.
+
+1. Fit covariate balancing propensity score weights: give `balance()` the exposure and declare the exposure type.
+2. Add the weights to the data frame with `weights()`.
+3. Compare both sets of weights by giving `check_balance()` both columns.
+
+```{r}
+wait_times_bal <- wait_times_swts |>
+  mutate(park_close_hours = as.numeric(park_close) / 3600)
+
+cbps_fit <- balance(
+  wait_times_bal,
+  .exposure = wait_minutes_posted_avg,
+  .covariates = c(
+    park_close_hours,
+    park_extra_magic_morning,
+    park_temperature_high,
+    park_ticket_season
+  ),
+  method = bw_cbps(convergence_tolerance = 1e-14),
+  exposure_type = "continuous"
+)
+
+wait_times_bal <- wait_times_bal |>
+  mutate(w_bal = weights(cbps_fit))
+
+check_balance(
+  wait_times_bal,
+  .vars = c(park_temperature_high, park_extra_magic_morning),
+  .exposure = wait_minutes_posted_avg,
+  .weights = c(swts, w_bal),
+  exposure_type = "continuous"
+)
+```
+
+The balancing weights drive both correlations to zero, which is exactly what they optimize. The energy row is the caution: it improves enormously on the stabilized weights but remains above the unweighted value, because the moment conditions constrain means and correlations, not the full joint distribution that energy measures.
+
+Continuous covariate balancing propensity score weights do not solve smooth estimating equations, so `ipw()` has no analytic standard error for them. Bootstrap the whole fit if you need an interval.
+
+## Your Turn 3
+
+Now, let's fit the outcome model!
+
+1. Estimate the relationship between posted wait times and actual wait times using the stabilized weights we just created, saving the model so we can pass it to `ipw()`.
+
+```{r}
+ipw_model <- lm(
+  wait_minutes_actual_avg ~ wait_minutes_posted_avg,
+  weights = swts,
+  data = wait_times_swts
+)
+
+ipw_model |>
+  tidy() |>
+  filter(term == "wait_minutes_posted_avg") |>
+  mutate(estimate = estimate * 10) |>
+  select(term, estimate)
+```
+
+2. Supply the propensity score model and the outcome model to `ipw()`, which uses a sandwich estimator that also accounts for the uncertainty in the propensity score model.
+
+```{r}
+ipw_fit <- ipw(post_time_model, ipw_model)
+
+ipw_fit
+```
+
+`ipw()` reports the estimate for one more minute of posted wait time, so multiply it by 10 to compare it to the estimate above. The point estimate matches the weighted regression; what `ipw()` adds is a standard error that accounts for having estimated the weights.
+
+3. Switch to the conditional reading with `as_conditional()`.
+
+```{r}
+as_conditional(ipw_fit) |>
+  tidy(conf.int = TRUE)
+```
+
+The conditional reading reports the outcome model's own coefficients. The per-minute slope matches the marginal `slope` row here because the outcome model is linear in the exposure with an identity link, and the intercept comes with it. The marginal reading is the estimand; the conditional reading is the regression table.
+
+## Stretch goal: Bootstrapped intervals
+
+Bootstrap confidence intervals for our estimate.
+
+There's nothing new here. Just remember, you need to bootstrap the entire modeling process!
+
+```{r}
+set.seed(1234)
+library(rsample)
+
+fit_model <- function(.split, ...) {
+  # get bootstrapped data frame
+  .df <- as.data.frame(.split)
+
+  post_time_model <- lm(
+    wait_minutes_posted_avg ~
+      park_close +
+      park_extra_magic_morning +
+      park_temperature_high +
+      park_ticket_season,
+    data = .df
+  )
+
+  .df <- post_time_model |>
+    augment(data = .df) |>
+    mutate(
+      swts = wt_ate(
+        .fitted,
+        wait_minutes_posted_avg,
+        exposure_type = "continuous",
+        stabilize = TRUE
+      )
+    )
+
+  lm(
+    wait_minutes_actual_avg ~ wait_minutes_posted_avg,
+    weights = swts,
+    data = .df
+  ) |>
+    tidy()
+}
+
+model_estimate <- bootstraps(wait_times, 1000, apparent = TRUE) |>
+  mutate(results = map(splits, fit_model))
+
+# using bias-corrected confidence intervals
+boot_estimate <- int_bca(model_estimate, results, .fn = fit_model)
+
+boot_estimate
+```
+
+---
+
+# Takeaways
+
+- We can calculate propensity scores for continuous exposures. `wt_ate()` uses `dnorm()` to use the normal density to transform predictions to a propensity-like scale, estimating the standard deviation from the model predictions with the pooled residual standard deviation. We can also use other approaches like quantile binning of the exposure, calculating probability-based propensity scores using categorical regression models. 
+- Continuous exposures are prone to misspecification and usually need to be stabilized. A simple stabilization multiplies the inverted propensity score density by the marginal density of the exposure, the fit from an intercept-only model such as `lm(exposure ~ 1)`. `wt_ate()` does this for you with `stabilize = TRUE`. This also applies to other types of exposures.
+- Stabilization is useful for any type of exposure where the weights are unbounded. Bounded weights like the ATO do not have this problem, one of their many benefits.
+- Using propensity scores for continuous exposures in outcome models is identical to using them with binary exposures.
+- Because propensity scores for continuous exposures are prone to positivity violation, check balance, and check the bootstrap distribution of your estimate for skew and to see if the mean estimate is different from your regression model.
+- If these problems are present, g-computation is often the better choice, but it does not remove the violation. It moves the problem into the outcome model, which extrapolates through the same sparse regions instead of weighting them. That is an improvement only when we can get the functional form right there.
+- Balancing weights are another option. They optimize covariate balance directly rather than modeling the exposure, which sidesteps the density estimation that makes continuous propensity scores fragile.
+- `check_eta_bias()` measures the bias positivity alone creates for an estimator, holding the fitted models as the truth. It is a check on the estimator, not a correction.
