@@ -1,0 +1,5 @@
+*.html
+*_files/
+/.quarto/
+.Rproj.user
+**/*.quarto_ipynb

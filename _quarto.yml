@@ -1,0 +1,6 @@
+project:
+  type: default
+  title: "Causal Inference in R: Exercise Solutions"
+
+execute:
+  echo: true
