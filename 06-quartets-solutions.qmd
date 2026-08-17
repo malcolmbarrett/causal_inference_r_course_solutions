@@ -1,0 +1,71 @@
+---
+title: "Causal inference is not just a statistics problem: Solutions"
+format: html
+---
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(quartets)
+
+causal_quartet <- causal_quartet |>
+  # hide the dataset names
+  mutate(dataset = as.integer(factor(dataset)))
+```
+
+## Your Turn 1
+
+`causal_quartet` has all four datasets stacked on top of one another, with the names of their data generating mechanisms hidden.
+
+For each of the 4 datasets, create a scatterplot looking at the relationship between `exposure` and `outcome`.
+
+```{r}
+causal_quartet |>
+  ggplot(aes(x = exposure, y = outcome)) +
+  geom_point() +
+  geom_smooth(method = "lm", formula = "y ~ x") +
+  facet_wrap(~dataset)
+```
+
+For each of the 4 datasets, look at the correlation between `exposure` and `covariate`
+
+```{r}
+causal_quartet |>
+  group_by(dataset) |>
+  summarise(corr = cor(exposure, covariate))
+```
+
+For each of the 4 datasets, fit a linear model to examine the relationship between the `exposure` and the `outcome`
+
+```{r}
+causal_quartet |>
+  nest_by(dataset) |>
+  mutate(ate = coef(lm(outcome ~ exposure, data = data))[2]) |>
+  ungroup() |>
+  select(dataset, ate)
+```
+
+## Your Turn 2
+
+For each of the following 4 datasets, fit a linear model examining the relationship between `outcome_followup` and `exposure_baseline` adjusting for `covariate_baseline`: 
+
+- `causal_collider_time`
+- `causal_confounding_time`
+- `causal_mediator_time`
+- `causal_m_bias_time`
+
+(Alternatively, you can work with `causal_quartet_time`, which has all four datasets stacked on top of one another.)
+
+```{r}
+causal_quartet_time |>
+  nest_by(dataset) |>
+  mutate(
+    ate = coef(lm(
+      outcome_followup ~ exposure_baseline + covariate_baseline,
+      data = data
+    ))[2]
+  ) |>
+  ungroup() |>
+  select(dataset, ate)
+```
